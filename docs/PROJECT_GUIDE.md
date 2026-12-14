@@ -9,7 +9,15 @@ For a short overview see the [README](../README.md). For the panel Q&A and demo 
 
 ## Fresh install (copy and paste)
 
-Needs **git**, **Python 3.10 or newer** (a version TensorFlow supports; tested on 3.13) and **Node.js 18+**. Open three terminals.
+Needs **git**, **Python 3.10 or newer** (a version TensorFlow supports; tested on 3.13) and **Node.js 18+**. You will run three apps, each in its own terminal window. Pick the steps for your system:
+
+- [macOS / Linux](#macos--linux)
+- [Windows (PowerShell)](#windows-powershell)
+- [Windows (Command Prompt)](#windows-command-prompt)
+
+The keys below are demo values. For anything real, generate one with `python -c "import secrets; print(secrets.token_hex(32))"` (works on every system) and use the same `TELEMETRY_API_KEY` in terminals 1 and 3.
+
+### macOS / Linux
 
 **Terminal 1: download the code and start the backend**
 
@@ -17,7 +25,7 @@ Needs **git**, **Python 3.10 or newer** (a version TensorFlow supports; tested o
 git clone https://github.com/vibeswithsajid/Behavior_Sentinel.git
 cd Behavior_Sentinel/backend
 python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
 export TELEMETRY_API_KEY="demo-telemetry-key-change-me"
 export BS_SECRET_KEY="demo-jwt-secret-change-me"
@@ -43,12 +51,101 @@ export TELEMETRY_API_KEY="demo-telemetry-key-change-me"
 npm run dev
 ```
 
-Then open:
+### Windows (PowerShell)
+
+**One-time setup**
+
+1. Install **Git**: https://git-scm.com/download/win
+2. Install **Python** 3.10 or newer: https://www.python.org/downloads/windows/ and tick **"Add python.exe to PATH"** in the installer.
+3. Install **Node.js** LTS: https://nodejs.org
+4. Open **PowerShell** and allow local scripts. Without this, PowerShell blocks `npm` and the virtual-environment activation script:
+   ```powershell
+   Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+   ```
+5. Optional but recommended: turn on long file paths, because TensorFlow's install can fail without them. Run PowerShell **as Administrator** once:
+   ```powershell
+   New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+   ```
+
+**Terminal 1: download the code and start the backend**
+
+```powershell
+git clone https://github.com/vibeswithsajid/Behavior_Sentinel.git
+cd Behavior_Sentinel\backend
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+$env:PYTHONUTF8 = "1"
+$env:TELEMETRY_API_KEY = "demo-telemetry-key-change-me"
+$env:BS_SECRET_KEY = "demo-jwt-secret-change-me"
+uvicorn main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+```
+
+`PYTHONUTF8=1` stops older Windows consoles from crashing on the emoji in the backend's log messages. If `py` is not found, use `python` instead.
+
+**Terminal 2: SOC dashboard** (open a new PowerShell window)
+
+```powershell
+cd Behavior_Sentinel\frontend
+npm install
+npm run dev
+```
+
+**Terminal 3: mock company portal** (open a new PowerShell window)
+
+```powershell
+cd Behavior_Sentinel\mock_company
+npm install
+$env:TELEMETRY_API_KEY = "demo-telemetry-key-change-me"
+npm run dev
+```
+
+Environment variables set with `$env:` last only for that window. Set them again whenever you open a new terminal.
+
+### Windows (Command Prompt)
+
+Same one-time setup as PowerShell (step 4 is not needed in Command Prompt).
+
+**Terminal 1**
+
+```bat
+git clone https://github.com/vibeswithsajid/Behavior_Sentinel.git
+cd Behavior_Sentinel\backend
+py -m venv .venv
+.venv\Scripts\activate.bat
+pip install -r requirements.txt
+set PYTHONUTF8=1
+set TELEMETRY_API_KEY=demo-telemetry-key-change-me
+set BS_SECRET_KEY=demo-jwt-secret-change-me
+uvicorn main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+```
+
+**Terminal 2**
+
+```bat
+cd Behavior_Sentinel\frontend
+npm install
+npm run dev
+```
+
+**Terminal 3**
+
+```bat
+cd Behavior_Sentinel\mock_company
+npm install
+set TELEMETRY_API_KEY=demo-telemetry-key-change-me
+npm run dev
+```
+
+In Command Prompt, do not put quotes or spaces around the value after `set`.
+
+### Open the apps
+
 - SOC dashboard: http://localhost:5173 (sign in as `manager` / `manager123`)
 - Apex Global portal: http://localhost:3000
 - API docs: http://localhost:8000/docs
 
-On Windows PowerShell, use `$env:TELEMETRY_API_KEY="..."` instead of `export`. The keys above are demo values; use `openssl rand -hex 32` for anything real.
+To stop an app, press `Ctrl + C` in its terminal. To start again later, skip `git clone` and `npm install`. Go into `backend`, activate the virtual environment again, set the variables, and run `uvicorn`.
 
 **Handing this to an AI assistant:** give it the repository link and this sentence: *"Clone https://github.com/vibeswithsajid/Behavior_Sentinel, read `docs/PROJECT_GUIDE.md`, and follow its Fresh install section to run all three apps."*
 
@@ -185,6 +282,8 @@ Generated files that are **not** stored in git: `backend/data/*.csv`, `backend/d
 - Node.js 18+ and npm
 - About 2 GB of free disk space for TensorFlow
 
+The commands below use macOS/Linux syntax. On Windows, use the PowerShell or Command Prompt versions in [Fresh install](#windows-powershell): `.\.venv\Scripts\Activate.ps1` instead of `source .venv/bin/activate`, `$env:NAME = "value"` (PowerShell) or `set NAME=value` (Command Prompt) instead of `export`, and `py` instead of `python3`.
+
 ### Step 1: Backend (port 8000)
 
 ```bash
@@ -192,8 +291,8 @@ cd backend
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-export TELEMETRY_API_KEY="$(openssl rand -hex 32)"
-export BS_SECRET_KEY="$(openssl rand -hex 32)"
+export TELEMETRY_API_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export BS_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 uvicorn main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
 ```
 
@@ -543,6 +642,12 @@ The panel Q&A in [PANEL_QA.md](PANEL_QA.md) has prepared answers.
 | CORS errors in the browser | Add your origin to `CORS_ALLOWED_ORIGINS`. |
 | TensorFlow will not install | Use a Python version TensorFlow supports (check pypi.org/project/tensorflow). |
 | Ports already in use | Stop other apps on 8000, 5173 or 3000. |
+| Windows: "running scripts is disabled on this system" | Run `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned` in PowerShell, or use Command Prompt instead. |
+| Windows: `py` or `python` not found | Reinstall Python and tick "Add python.exe to PATH", then open a new terminal. |
+| Windows: TensorFlow install fails with a path error | Turn on long paths (see the Windows one-time setup), restart the terminal, and run `pip install -r requirements.txt` again. |
+| Windows: `UnicodeEncodeError` in the backend log | Set `$env:PYTHONUTF8 = "1"` (PowerShell) or `set PYTHONUTF8=1` (Command Prompt) before starting `uvicorn`. |
+| Windows: telemetry returns 401 | `$env:` and `set` values only last for one window. Set `TELEMETRY_API_KEY` again in both the backend and mock_company windows. |
+| Ports in use on Windows | Find the process with `netstat -ano \| findstr :8000`, then stop it with `taskkill /PID <pid> /F`. |
 
 ## 21. Limitations and future work
 

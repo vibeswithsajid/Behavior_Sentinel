@@ -39,11 +39,13 @@
 
 ## Quick Start (Running Both Entities)
 
+> **On Windows?** The commands below are for macOS/Linux. Use the PowerShell or Command Prompt steps in [`docs/PROJECT_GUIDE.md`](docs/PROJECT_GUIDE.md#windows-powershell).
+
 ### 1. Start the BehaviorSentinel Backend (Port 8000)
 ```bash
 cd backend
 pip install -r requirements.txt
-export TELEMETRY_API_KEY="$(openssl rand -hex 32)"
+export TELEMETRY_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload --no-proxy-headers
 ```
 API docs: **http://localhost:8000/docs**
