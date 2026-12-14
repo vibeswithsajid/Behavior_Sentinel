@@ -2,6 +2,8 @@
 
 > **AI-driven insider threat detection** — real-time behavioural profiling, ensemble anomaly detection, and SHAP-explainable analyst alerts.
 
+📘 **Full project guide, including copy-paste install steps for a fresh machine:** [`docs/PROJECT_GUIDE.md`](docs/PROJECT_GUIDE.md)
+
 ---
 
 ## Architecture & Multi-Entity Model
