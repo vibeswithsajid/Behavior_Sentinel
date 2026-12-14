@@ -14,7 +14,7 @@ Needs **git**, **Python 3.10 or newer** (a version TensorFlow supports; tested o
 **Terminal 1: download the code and start the backend**
 
 ```bash
-git clone -b fix/core-bugs https://github.com/vibeswithsajid/Behavior_Sentinel.git
+git clone https://github.com/vibeswithsajid/Behavior_Sentinel.git
 cd Behavior_Sentinel/backend
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
@@ -50,7 +50,7 @@ Then open:
 
 On Windows PowerShell, use `$env:TELEMETRY_API_KEY="..."` instead of `export`. The keys above are demo values; use `openssl rand -hex 32` for anything real.
 
-**Handing this to an AI assistant:** give it the repository link and this sentence: *"Clone https://github.com/vibeswithsajid/Behavior_Sentinel (branch `fix/core-bugs`), read `docs/PROJECT_GUIDE.md`, and follow its Fresh install section to run all three apps."*
+**Handing this to an AI assistant:** give it the repository link and this sentence: *"Clone https://github.com/vibeswithsajid/Behavior_Sentinel, read `docs/PROJECT_GUIDE.md`, and follow its Fresh install section to run all three apps."*
 
 ---
 
