@@ -19,6 +19,7 @@ FEATURES = [
     "email_recipients_count",
 ]
 
+MIN_HISTORY = 7   # days of history needed before deviations are scored
 ROLLING_WINDOW = 30   # days for baseline
 EPS = 1e-6            # avoid division by zero
 
@@ -48,7 +49,10 @@ def compute_deviation_features(df: pd.DataFrame) -> pd.DataFrame:
             window = user_df.iloc[start:i]
 
             for feat in FEATURES:
-                if len(window) == 0:
+                # Warm-up: with < MIN_HISTORY days the baseline is meaningless
+                # (day 2 has a 1-day window, std=NaN) and produced huge fake
+                # deviations that dominated model scaling. Treat as "no deviation".
+                if len(window) < MIN_HISTORY:
                     rolling_means[feat].append(user_df[feat].iloc[i])
                     rolling_stds[feat].append(1.0)
                 else:

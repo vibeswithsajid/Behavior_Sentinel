@@ -80,6 +80,22 @@ CREATE TABLE IF NOT EXISTS activity_events (
     hour              INTEGER DEFAULT 0,
     created_at        TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS login_contexts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      TEXT NOT NULL,
+    ts           TEXT NOT NULL,
+    ip           TEXT,
+    device       TEXT,
+    category     TEXT,
+    country      TEXT,
+    city         TEXT,
+    lat          REAL,
+    lon          REAL,
+    network_risk REAL DEFAULT 0,
+    signals      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_login_ctx_user ON login_contexts(user_id, ts);
 """
 
 
@@ -96,6 +112,14 @@ def init_db():
     """Create tables if they don't exist."""
     conn = _get_conn()
     conn.executescript(SCHEMA)
+    # Migrations for DBs created by older versions
+    for table, col, ddl in [
+        ("alerts",      "source", "TEXT DEFAULT 'batch'"),
+        ("risk_scores", "source", "TEXT DEFAULT 'batch'"),
+    ]:
+        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+        if col not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
     conn.commit()
     conn.close()
 
@@ -118,38 +142,74 @@ def load_users_from_csv(meta_csv: str):
     conn.close()
 
 
+LOG_COLUMNS = [
+    "user_id", "day", "login_hour", "files_accessed", "data_transfer_mb",
+    "failed_logins", "after_hours_access", "usb_events", "email_recipients_count",
+]
+
+
 def load_logs_from_csv(logs_csv: str):
-    """Populate logs table from logs.csv (skip if already loaded)."""
+    """
+    Sync logs.csv → logs table. Idempotent: rows already present
+    (same user_id + day) are skipped, new rows are inserted.
+    Previously this bailed out whenever the table was non-empty, so rows
+    appended later (seeded history, aggregate_day) never reached the DB.
+    """
     if not os.path.exists(logs_csv):
         return
+    df = pd.read_csv(logs_csv)
+    if df.empty:
+        return
+    df = df[LOG_COLUMNS]
     conn = _get_conn()
     cur = conn.cursor()
-    count = cur.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
-    if count > 0:
-        conn.close()
-        return  # already loaded
-
-    df = pd.read_csv(logs_csv)
-    df.to_sql("logs", conn, if_exists="append", index=False, method="multi")
+    before = conn.total_changes
+    cur.executemany(
+        f"INSERT OR IGNORE INTO logs ({', '.join(LOG_COLUMNS)}) "
+        f"VALUES ({', '.join('?' for _ in LOG_COLUMNS)})",
+        [tuple(None if pd.isna(v) else (v.item() if hasattr(v, "item") else v) for v in row)
+         for row in df.itertuples(index=False, name=None)],
+    )
     conn.commit()
+    inserted = conn.total_changes - before
     conn.close()
-    print(f"  Loaded {len(df):,} log records into DB")
+    if inserted:
+        print(f"  Loaded {inserted:,} new log records into DB")
 
 
 # ── CRUD: Users ───────────────────────────────────────────────────────────────
 
+# A user's current score = max(latest batch-model score, highest real-time
+# telemetry score in the last 24h). Previously the latest row of either kind
+# won, so re-running batch detection silently erased a live attack.
+REALTIME_WINDOW_SQL = "strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 day')"
+
+_CURRENT_SCORES_SQL = f"""
+    SELECT user_id,
+           MAX(score)       AS score,
+           MAX(computed_at) AS computed_at
+    FROM (
+        SELECT user_id, score, computed_at FROM (
+            SELECT user_id, score, computed_at,
+                   ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY computed_at DESC) AS rn
+            FROM risk_scores WHERE COALESCE(source, 'batch') = 'batch'
+        ) WHERE rn = 1
+        UNION ALL
+        SELECT user_id, score, computed_at FROM risk_scores
+        WHERE source = 'realtime' AND computed_at >= {REALTIME_WINDOW_SQL}
+    )
+    GROUP BY user_id
+"""
+
+
 def get_all_users() -> List[Dict[str, Any]]:
     conn = _get_conn()
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT u.user_id, u.name, u.department,
                COALESCE(rs.score, 0) AS risk_score,
                rs.computed_at
         FROM users u
-        LEFT JOIN (
-            SELECT user_id, score, computed_at,
-                   ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY computed_at DESC) AS rn
-            FROM risk_scores
-        ) rs ON u.user_id = rs.user_id AND rs.rn = 1
+        LEFT JOIN ({_CURRENT_SCORES_SQL}) rs ON u.user_id = rs.user_id
         ORDER BY risk_score DESC
     """).fetchall()
     conn.close()
@@ -177,17 +237,18 @@ def get_user_logs(user_id: str) -> List[Dict[str, Any]]:
 
 # ── CRUD: Risk Scores ─────────────────────────────────────────────────────────
 
-def upsert_risk_scores(scores: List[Dict[str, Any]]):
+def upsert_risk_scores(scores: List[Dict[str, Any]], source: str = "batch"):
     """
     Insert a fresh batch of risk scores (one row per user per detection run).
+    source: 'batch' (ML pipeline) or 'realtime' (telemetry event).
     """
     conn = _get_conn()
     now = datetime.utcnow().isoformat()
     cur = conn.cursor()
     for s in scores:
         cur.execute(
-            "INSERT INTO risk_scores (user_id, score, computed_at) VALUES (?, ?, ?)",
-            (s["user_id"], s["risk_score"], now),
+            "INSERT INTO risk_scores (user_id, score, computed_at, source) VALUES (?, ?, ?, ?)",
+            (s["user_id"], s["risk_score"], now, source),
         )
     conn.commit()
     conn.close()
@@ -196,7 +257,7 @@ def upsert_risk_scores(scores: List[Dict[str, Any]]):
 def get_latest_risk_score(user_id: str) -> Optional[float]:
     conn = _get_conn()
     row = conn.execute(
-        "SELECT score FROM risk_scores WHERE user_id = ? ORDER BY computed_at DESC LIMIT 1",
+        f"SELECT score FROM ({_CURRENT_SCORES_SQL}) WHERE user_id = ?",
         (user_id,)
     ).fetchone()
     conn.close()
@@ -224,11 +285,11 @@ def _severity(score: float) -> str:
 
 def rebuild_alerts(scores: List[Dict[str, Any]], explanations: Dict[str, str]):
     """
-    Clear non-dismissed alerts and rebuild from current scores > 65.
-    Preserves dismissed=1 rows.
+    Clear non-dismissed *batch* alerts and rebuild from current scores > 65.
+    Preserves dismissed rows and real-time telemetry alerts.
     """
     conn = _get_conn()
-    conn.execute("DELETE FROM alerts WHERE dismissed = 0")
+    conn.execute("DELETE FROM alerts WHERE dismissed = 0 AND COALESCE(source, 'batch') = 'batch'")
     now = datetime.utcnow().isoformat()
     cur = conn.cursor()
     for s in scores:
@@ -236,8 +297,8 @@ def rebuild_alerts(scores: List[Dict[str, Any]], explanations: Dict[str, str]):
         if score > 65:
             uid = s["user_id"]
             cur.execute(
-                """INSERT INTO alerts (user_id, risk_score, severity, explanation, dismissed, created_at)
-                   VALUES (?, ?, ?, ?, 0, ?)""",
+                """INSERT INTO alerts (user_id, risk_score, severity, explanation, dismissed, created_at, source)
+                   VALUES (?, ?, ?, ?, 0, ?, 'batch')""",
                 (uid, score, _severity(score), explanations.get(uid, ""), now),
             )
     conn.commit()
@@ -359,3 +420,40 @@ def get_activity_summary(user_id: str, days: int = 7) -> List[Dict[str, Any]]:
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+# ── Login / network context ───────────────────────────────────────────────────
+
+def record_login_context(user_id, ts, ip, device, category, country, city,
+                         lat, lon, network_risk, signals):
+    conn = _get_conn()
+    conn.execute(
+        """INSERT INTO login_contexts
+           (user_id, ts, ip, device, category, country, city, lat, lon, network_risk, signals)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (user_id, ts, ip, device, category, country, city, lat, lon, network_risk, signals),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_login_contexts(user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+    """Most recent first."""
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT * FROM login_contexts WHERE user_id = ? ORDER BY ts DESC, id DESC LIMIT ?",
+        (user_id, limit),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def count_events() -> Dict[str, int]:
+    conn = _get_conn()
+    out = {
+        "log_days":       conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0],
+        "activity":       conn.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0],
+        "login_contexts": conn.execute("SELECT COUNT(*) FROM login_contexts").fetchone()[0],
+    }
+    conn.close()
+    return out

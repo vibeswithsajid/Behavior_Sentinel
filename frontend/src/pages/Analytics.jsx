@@ -27,10 +27,13 @@ export default function Analytics() {
   const [users, setUsers] = useState([]);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [latencyMs, setLatencyMs] = useState(null);
 
   useEffect(() => {
+    const t0 = performance.now();
     Promise.all([fetchUsers(), fetchStats()])
       .then(([u, s]) => {
+        setLatencyMs(Math.round(performance.now() - t0));
         setUsers(u || []);
         setStats(s || null);
       })
@@ -99,20 +102,20 @@ export default function Analytics() {
             <Activity size={15} className="text-[#2563EB]" />
           </div>
           <div className="text-2xl font-semibold text-[#0F172A] tabular-nums mt-1">
-            {stats?.avg_risk_score ?? "32.4"}
+            {stats?.avg_risk_score ?? "—"}
           </div>
           <div className="text-[11px] text-[#16A34A] font-medium">Standard fleet baseline</div>
         </div>
 
         <div className="stat-card">
           <div className="flex items-center justify-between text-[#64748B] text-[12px]">
-            <span>Inference Latency</span>
+            <span>API Round-Trip</span>
             <Clock size={15} className="text-[#16A34A]" />
           </div>
           <div className="text-2xl font-semibold text-[#0F172A] tabular-nums mt-1">
-            38 ms
+            {latencyMs != null ? `${latencyMs} ms` : "—"}
           </div>
-          <div className="text-[11px] text-[#64748B]">Sub-50ms real-time SLA</div>
+          <div className="text-[11px] text-[#64748B]">Measured on this page load</div>
         </div>
 
         <div className="stat-card">

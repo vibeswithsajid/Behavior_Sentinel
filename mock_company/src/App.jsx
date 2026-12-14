@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
 
-const SENTINEL_API = "http://localhost:8000/api/telemetry/event";
+const SENTINEL_API = "/api/telemetry/event";
 
 const EMPLOYEES = [
   {
@@ -101,9 +101,22 @@ const VAULT_FILES = [
   },
 ];
 
+// Where the employee is connecting from. IPs use RFC 1918 / RFC 5737 demo ranges
+// that BehaviorSentinel's offline IP-intel table classifies (backend/network_context.py).
+const rand = (n) => Math.floor(Math.random() * n) + 2;
+const NETWORKS = {
+  office:      { label: "HQ LAN · Bengaluru",        ip: () => `10.20.${rand(18)}.${rand(240)}` },
+  corp_vpn:    { label: "Corporate VPN",             ip: () => `172.16.${rand(2)}.${rand(240)}` },
+  home:        { label: "Home ISP · Hyderabad",      ip: () => `192.0.2.${rand(120)}` },
+  personal_vpn:{ label: "Personal VPN · Amsterdam",  ip: () => `198.51.100.${rand(120)}` },
+  tor:         { label: "Tor Browser",               ip: () => `203.0.113.${rand(240)}` },
+  london:      { label: "Mobile · London (travel)",  ip: () => `198.18.${rand(200)}.${rand(240)}` },
+};
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState(EMPLOYEES[0]);
   const [isNightMode, setIsNightMode] = useState(false);
+  const [network, setNetwork] = useState("office");
   const [activeTab, setActiveTab] = useState("vault"); // "vault" | "scenarios" | "custom"
   const [sending, setSending] = useState(false);
   const [lastVerdict, setLastVerdict] = useState(null);
@@ -124,7 +137,9 @@ export default function App() {
 
   const dispatchTelemetry = async (action, details, title) => {
     setSending(true);
-    const hour = isNightMode ? 2 : (details.hour ?? 11);
+    // Scenario-specified hour wins; otherwise follow the shift toggle.
+    // (Scenarios call setIsNightMode() right before dispatch, so isNightMode is still stale here.)
+    const hour = details.hour ?? (isNightMode ? 2 : 11);
     const payload = {
       user_id: currentUser.id,
       action: action,
@@ -132,6 +147,8 @@ export default function App() {
         ...details,
         hour: hour,
         is_after_hours: hour < 9 || hour >= 18 ? 1 : 0,
+        ip: details.ip ?? NETWORKS[details.network ?? network].ip(),
+        device: details.device ?? `APEX-LAPTOP-${currentUser.id.toUpperCase()}`,
         performed_by_name: currentUser.name,
         role: currentUser.roleLevel,
       },
@@ -149,6 +166,11 @@ export default function App() {
           `[ANOMALY_FLAGGED] Risk Score: ${verdict.risk_score} (${verdict.severity.toUpperCase()}) — Incident queued to SOC`,
           "danger"
         );
+      } else if (verdict.severity === "medium") {
+        showToast(
+          `[WATCH_LIST] Risk Score: ${verdict.risk_score} (MEDIUM) — monitored, no incident`,
+          "warning"
+        );
       } else {
         showToast(
           `[TELEMETRY_LOGGED] Risk Score: ${verdict.risk_score} (Normal Baseline)`,
@@ -156,8 +178,14 @@ export default function App() {
         );
       }
     } catch (err) {
-      console.error("Telemetry failed:", err);
-      showToast("[ERR_CONN] Telemetry engine unreachable at localhost:8000", "warning");
+      const status = err.response?.status;
+      console.error("Telemetry failed:", status ?? err.message);
+      showToast(
+        status === 401
+          ? "Telemetry authentication failed. Check TELEMETRY_API_KEY in both services."
+          : "Telemetry could not be sent. Check that the backend is running on port 8000.",
+        "warning"
+      );
     } finally {
       setSending(false);
     }
@@ -257,6 +285,50 @@ export default function App() {
         );
         break;
 
+      case "corp_vpn_normal":
+        setIsNightMode(false);
+        dispatchTelemetry(
+          "file_access",
+          { filename: "Sprint_Backlog_Q4.xlsx", bytes_mb: 2.1, files_count: 3, hour: 19, is_after_hours: 1, failed_count: 0, usb_events: 0, network: "corp_vpn" },
+          "Remote work over Corporate VPN"
+        );
+        break;
+
+      case "personal_vpn_normal":
+        setIsNightMode(false);
+        dispatchTelemetry(
+          "file_access",
+          { filename: "Engineering_System_Architecture.pdf", bytes_mb: 4.8, files_count: 2, hour: 11, is_after_hours: 0, failed_count: 0, usb_events: 0, network: "personal_vpn" },
+          "Normal work through a personal VPN"
+        );
+        break;
+
+      case "vpn_exfiltration":
+        setIsNightMode(true);
+        dispatchTelemetry(
+          "mass_exfiltration",
+          { filename: "Apex_Proprietary_Source_Code_Git.bundle", bytes_mb: 510, files_count: 60, hour: 1, is_after_hours: 1, usb_events: 0, network: "personal_vpn" },
+          "Exfiltration hidden behind a commercial VPN"
+        );
+        break;
+
+      case "impossible_travel":
+        setIsNightMode(false);
+        (async () => {
+          await dispatchTelemetry(
+            "file_access",
+            { filename: "Sprint_Backlog_Q4.xlsx", bytes_mb: 1.2, files_count: 2, hour: 10, is_after_hours: 0, failed_count: 0, usb_events: 0, network: "office" },
+            "Session 1 — office"
+          );
+          await new Promise((r) => setTimeout(r, 1500));
+          await dispatchTelemetry(
+            "login",
+            { filename: "SSO_Portal", bytes_mb: 0.5, files_count: 1, hour: 10, is_after_hours: 0, failed_count: 0, usb_events: 0, network: "london", device: "iPhone-15-UNREGISTERED" },
+            "Session 2 — London, minutes later"
+          );
+        })();
+        break;
+
       default:
         break;
     }
@@ -276,7 +348,7 @@ export default function App() {
           </span>
           <span className="text-zinc-600 hidden sm:inline">|</span>
           <span className="text-zinc-500 hidden sm:inline text-[11px]">
-            TELEMETRY_PIPELINE: <span className="text-zinc-300 font-mono">http://localhost:8000/api/telemetry/event</span>
+            TELEMETRY_PIPELINE: <span className="text-zinc-300 font-mono">{SENTINEL_API}</span>
           </span>
         </div>
 
@@ -316,6 +388,21 @@ export default function App() {
 
           {/* User selector & Mode toggle */}
           <div className="flex items-center gap-3 flex-wrap">
+            {/* Network location selector */}
+            <label className="flex items-center gap-2 text-[11px] font-mono text-zinc-400">
+              <span>NETWORK:</span>
+              <select
+                id="network-select"
+                value={network}
+                onChange={(e) => setNetwork(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 text-zinc-100 rounded px-2 py-1.5 text-[11px] font-mono"
+              >
+                {Object.entries(NETWORKS).map(([k, n]) => (
+                  <option key={k} value={k}>{n.label}</option>
+                ))}
+              </select>
+            </label>
+
             {/* Shift Mode toggle */}
             <button
               onClick={() => setIsNightMode(!isNightMode)}
@@ -492,6 +579,114 @@ export default function App() {
                   Trigger multi-variable insider telemetry vectors. BehaviorSentinel evaluates behavioral drift against baseline profiles,
                   generates mathematical SHAP feature weight attributions, and dispatches incidents to the port 5173 SOC alert queue.
                 </p>
+              </div>
+
+              <div className="bg-[#121215] border border-zinc-800 rounded-lg p-4">
+                <h2 className="text-xs font-bold font-mono tracking-wider text-zinc-200 uppercase">
+                  // VPN_AND_LOGIN_CONTEXT_SUITE
+                </h2>
+                <p className="text-[11px] text-zinc-400 font-mono mt-1 leading-relaxed">
+                  Network context (IP reputation, new country/device, impossible travel) is fused with the behavioural score.
+                  A VPN alone is not an incident; a VPN plus abnormal behaviour is.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="corp-card hover:border-zinc-500">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-300 bg-zinc-800 px-2 py-0.5 rounded border border-zinc-700">
+                      VPN_01 // EXPECT: LOW
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-500">[NO_FALSE_ALARM]</span>
+                  </div>
+                  <h3 className="text-xs font-bold text-zinc-100 font-mono">Remote Work over Corporate VPN</h3>
+                  <p className="text-[11px] text-zinc-400 font-mono mt-1 leading-relaxed">
+                    Jordan works from home at 19:00 through the company's own VPN gateway. Trusted network + normal behaviour → should NOT alert.
+                  </p>
+                  <div className="mt-3 text-[10px] font-mono text-zinc-400 bg-zinc-950 p-2.5 rounded border border-zinc-800/80 space-y-0.5">
+                    <div>• NETWORK: 172.16.x.x (CORP_VPN, TRUSTED)</div>
+                    <div>• BEHAVIOUR: 3 files, 2 MB</div>
+                  </div>
+                  <button
+                    id="scenario-corp_vpn_normal"
+                    onClick={() => runScenario("corp_vpn_normal")}
+                    disabled={sending}
+                    className="w-full mt-3 corp-btn-primary text-center py-2"
+                  >
+                    [ RUN TRUSTED VPN SESSION ]
+                  </button>
+                </div>
+                <div className="corp-card hover:border-zinc-500">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-300 bg-zinc-800 px-2 py-0.5 rounded border border-zinc-700">
+                      VPN_02 // EXPECT: WATCH
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-500">[ANONYMISER]</span>
+                  </div>
+                  <h3 className="text-xs font-bold text-zinc-100 font-mono">Normal Work via Personal VPN</h3>
+                  <p className="text-[11px] text-zinc-400 font-mono mt-1 leading-relaxed">
+                    Same normal work, but through a consumer VPN exiting in Amsterdam. Raises network risk only → watch-list, no incident.
+                  </p>
+                  <div className="mt-3 text-[10px] font-mono text-zinc-400 bg-zinc-950 p-2.5 rounded border border-zinc-800/80 space-y-0.5">
+                    <div>• NETWORK: 198.51.100.x (COMMERCIAL_VPN)</div>
+                    <div>• BEHAVIOUR: within baseline</div>
+                  </div>
+                  <button
+                    id="scenario-personal_vpn_normal"
+                    onClick={() => runScenario("personal_vpn_normal")}
+                    disabled={sending}
+                    className="w-full mt-3 corp-btn-primary text-center py-2"
+                  >
+                    [ RUN PERSONAL VPN SESSION ]
+                  </button>
+                </div>
+                <div className="corp-card hover:border-zinc-500">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-300 bg-zinc-800 px-2 py-0.5 rounded border border-zinc-700">
+                      VPN_03 // EXPECT: CRITICAL
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-500">[VPN_EXFIL]</span>
+                  </div>
+                  <h3 className="text-xs font-bold text-zinc-100 font-mono">Exfiltration Hidden Behind a VPN</h3>
+                  <p className="text-[11px] text-zinc-400 font-mono mt-1 leading-relaxed">
+                    Insider hides location with a VPN and pulls 510 MB of source code at 01:00. VPN masks WHERE, not WHAT → behaviour model still fires.
+                  </p>
+                  <div className="mt-3 text-[10px] font-mono text-zinc-400 bg-zinc-950 p-2.5 rounded border border-zinc-800/80 space-y-0.5">
+                    <div>• NETWORK: 198.51.100.x (COMMERCIAL_VPN)</div>
+                    <div>• BYTES: 510 MB · 60 FILES · 01:00</div>
+                  </div>
+                  <button
+                    id="scenario-vpn_exfiltration"
+                    onClick={() => runScenario("vpn_exfiltration")}
+                    disabled={sending}
+                    className="w-full mt-3 corp-btn-danger text-center py-2"
+                  >
+                    [ EXECUTE VPN EXFILTRATION ]
+                  </button>
+                </div>
+                <div className="corp-card hover:border-zinc-500">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-300 bg-zinc-800 px-2 py-0.5 rounded border border-zinc-700">
+                      VPN_04 // EXPECT: HIGH
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-500">[GEO_VELOCITY]</span>
+                  </div>
+                  <h3 className="text-xs font-bold text-zinc-100 font-mono">Stolen Credentials · Impossible Travel</h3>
+                  <p className="text-[11px] text-zinc-400 font-mono mt-1 leading-relaxed">
+                    Session from Bengaluru office, then a login from London on an unknown iPhone seconds later (~8,000 km).
+                  </p>
+                  <div className="mt-3 text-[10px] font-mono text-zinc-400 bg-zinc-950 p-2.5 rounded border border-zinc-800/80 space-y-0.5">
+                    <div>• SESSION_1: 10.20.x.x BENGALURU</div>
+                    <div>• SESSION_2: 198.18.x.x LONDON · NEW DEVICE</div>
+                  </div>
+                  <button
+                    id="scenario-impossible_travel"
+                    onClick={() => runScenario("impossible_travel")}
+                    disabled={sending}
+                    className="w-full mt-3 corp-btn-danger text-center py-2"
+                  >
+                    [ REPLAY IMPOSSIBLE TRAVEL ]
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

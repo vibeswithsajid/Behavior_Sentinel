@@ -6,7 +6,9 @@ import {
   runDetection,
   aggregateAndDetect,
   fetchLiveTelemetry,
+  fetchRiskHistory,
 } from "../api";
+import LiveTelemetryFeed from "../components/LiveTelemetryFeed";
 import { useAuth } from "../context/AuthContext";
 import DownloadPanel from "../components/DownloadPanel";
 import {
@@ -104,20 +106,25 @@ function StatCard({ icon, label, value, sub, color = "blue", loading }) {
 }
 
 // ── Realistic Area Chart (Linear/Stripe aesthetic) ───────────────────────────
-function RiskActivityChart({ users }) {
-  const data = useMemo(() => {
-    const days = 14;
-    return Array.from({ length: days }, (_, i) => {
-      const base = 24 + i * 2.2;
-      const wave = Math.sin(i * 0.9) * 11;
-      const riskVal = Math.max(12, Math.min(88, Math.round(base + wave)));
-      return {
-        day: i === 0 ? "14d ago" : i === 7 ? "7d ago" : i === 13 ? "Today" : `${14 - i}d`,
-        risk: riskVal,
-        events: Math.floor(180 + Math.sin(i * 0.6) * 60 + i * 12),
-      };
-    });
-  }, [users]);
+function RiskActivityChart({ history }) {
+  // Real per-day ensemble scores from the last detection run (/api/risk-history)
+  const data = useMemo(
+    () =>
+      (history || []).map((d) => ({
+        day: `D${d.day}`,
+        risk: d.mean_risk,
+        peak: d.max_risk,
+      })),
+    [history]
+  );
+
+  if (!data.length) {
+    return (
+      <div className="flex items-center justify-center h-[220px] text-[#94A3B8] text-sm">
+        Run detection to populate the fleet risk trend
+      </div>
+    );
+  }
 
   const CustomTooltip = ({ active, payload, label }) => {
     if (!active || !payload?.length) return null;
@@ -154,7 +161,7 @@ function RiskActivityChart({ users }) {
           tick={{ fontSize: 11, fill: "#94A3B8" }}
           tickLine={false}
           axisLine={false}
-          interval={2}
+          interval={1}
         />
         <YAxis
           tick={{ fontSize: 11, fill: "#94A3B8" }}
@@ -171,7 +178,19 @@ function RiskActivityChart({ users }) {
           strokeWidth={2}
           fill="url(#riskGrad)"
           dot={false}
+          isAnimationActive={false}
           activeDot={{ r: 4, fill: "#2563EB", stroke: "#FFFFFF", strokeWidth: 2 }}
+        />
+        <Area
+          type="monotone"
+          dataKey="peak"
+          name="Highest user score"
+          stroke="#DC2626"
+          strokeWidth={1.5}
+          strokeDasharray="4 3"
+          fill="none"
+          dot={false}
+          isAnimationActive={false}
         />
       </AreaChart>
     </ResponsiveContainer>
@@ -208,22 +227,23 @@ function RiskDistributionChart({ users }) {
       <PieChart>
         <Pie
           data={data}
-          cx="45%"
-          cy="50%"
-          innerRadius={54}
-          outerRadius={78}
+          cx="50%"
+          cy="42%"
+          innerRadius={48}
+          outerRadius={70}
           paddingAngle={3}
           dataKey="value"
           strokeWidth={0}
+          isAnimationActive={false}
         >
           {data.map((entry, i) => (
             <Cell key={i} fill={entry.color} />
           ))}
         </Pie>
         <Legend
-          layout="vertical"
-          align="right"
-          verticalAlign="middle"
+          layout="horizontal"
+          align="center"
+          verticalAlign="bottom"
           formatter={(value, entry) => (
             <span className="text-[12px] text-[#0F172A] font-medium">
               {value} <span className="text-[#64748B] tabular-nums font-normal">({entry.payload.value})</span>
@@ -260,18 +280,21 @@ export default function Dashboard() {
   const [filter, setFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [liveEvents, setLiveEvents] = useState([]);
+  const [riskHistory, setRiskHistory] = useState([]);
   const lastEventIdRef = useRef(null);
 
   const loadData = async () => {
     try {
       setError(null);
-      const [u, s, evts] = await Promise.all([
+      const [u, s, evts, hist] = await Promise.all([
         fetchUsers(),
         fetchStats(),
         fetchLiveTelemetry(10).catch(() => []),
+        fetchRiskHistory(14).catch(() => []),
       ]);
       setUsers(u || []);
       setStats(s || null);
+      setRiskHistory(hist || []);
       if (evts?.length > 0) {
         setLiveEvents(evts);
         lastEventIdRef.current = evts[0]?.id;
@@ -354,9 +377,10 @@ export default function Dashboard() {
   const highRiskCount = users.filter((u) => u.risk_score >= 65).length;
   const criticalCount = users.filter((u) => u.risk_score >= 80).length;
   const eventsAnalyzed = useMemo(() => {
-    // Total events analyzed: 45 days * users + live telemetry stream
-    return (users.length * 45 * 18 + liveEvents.length * 12).toLocaleString();
-  }, [users, liveEvents]);
+    const e = stats?.events_analyzed;
+    if (!e) return "—";
+    return (e.log_days + e.activity + e.login_contexts).toLocaleString();
+  }, [stats]);
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6">
@@ -449,7 +473,7 @@ export default function Dashboard() {
           icon={<Activity size={16} />}
           label="Events Analyzed"
           value={eventsAnalyzed}
-          sub="Baseline & telemetry events"
+          sub="User-days, live events & sessions"
           color="blue"
           loading={loading}
         />
@@ -473,12 +497,12 @@ export default function Dashboard() {
             <div>
               <h3 className="text-[14px] font-semibold text-[#0F172A]">Risk Activity Over Time</h3>
               <p className="text-[12px] text-[#64748B] mt-0.5">
-                14-day rolling average fleet anomaly trend
+                Mean (blue) and peak (red) ensemble anomaly score per day, last 14 days
               </p>
             </div>
             <span className="badge-neutral text-[11px]">Ensemble Model</span>
           </div>
-          <RiskActivityChart users={users} />
+          <RiskActivityChart history={riskHistory} />
         </div>
 
         {/* Risk Distribution chart */}
@@ -523,6 +547,9 @@ export default function Dashboard() {
           <ExternalLink size={12} />
         </a>
       </div>
+
+      {/* ── Live Telemetry Feed (real-time evaluations incl. VPN / login context) */}
+      <LiveTelemetryFeed events={liveEvents} onSelect={(uid) => navigate(`/user/${uid}`)} />
 
       {/* ── Recent Detections Table ─────────────────────────────────── */}
       <div className="card p-0 overflow-hidden">

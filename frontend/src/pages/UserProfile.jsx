@@ -143,6 +143,85 @@ function InvestigationSteps({ score, logs }) {
   );
 }
 
+const NET_BADGE = {
+  office: "text-[#16A34A] bg-[#F0FDF4] border-[#BBF7D0]",
+  corp_vpn: "text-[#16A34A] bg-[#F0FDF4] border-[#BBF7D0]",
+  residential: "text-[#475569] bg-[#F8FAFC] border-[#E2E8F0]",
+  commercial_vpn: "text-[#D97706] bg-[#FFFBEB] border-[#FDE68A]",
+  hosting: "text-[#D97706] bg-[#FFFBEB] border-[#FDE68A]",
+  tor: "text-[#DC2626] bg-[#FEF2F2] border-[#FECACA]",
+};
+const NET_LABEL = {
+  office: "Office LAN",
+  corp_vpn: "Corporate VPN",
+  residential: "Residential / mobile",
+  commercial_vpn: "Commercial VPN",
+  hosting: "Cloud / proxy",
+  tor: "Tor exit",
+  unknown: "Unclassified",
+};
+
+function LoginContextTable({ rows }) {
+  if (!rows.length) return null;
+  return (
+    <div className="card p-0 overflow-hidden">
+      <div className="px-5 py-4 border-b border-[#E2E8F0]">
+        <h4 className="text-[14px] font-semibold text-[#0F172A]">Login & Network Context</h4>
+        <p className="text-[12px] text-[#64748B] mt-0.5">
+          Recent sessions with IP reputation, novelty and impossible-travel checks. Corporate VPN is trusted;
+          consumer VPN / Tor only adds risk, and behaviour is still scored independently.
+        </p>
+      </div>
+      <div className="overflow-x-auto max-h-72 overflow-y-auto">
+        <table className="w-full text-left border-collapse">
+          <thead className="sticky top-0 bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B] uppercase tracking-wider">
+            <tr>
+              <th className="py-2.5 px-4">Time (UTC)</th>
+              <th className="py-2.5 px-4">Source IP</th>
+              <th className="py-2.5 px-4">Network</th>
+              <th className="py-2.5 px-4">Location</th>
+              <th className="py-2.5 px-4 hidden xl:table-cell">Device</th>
+              <th className="py-2.5 px-4">Signals</th>
+              <th className="py-2.5 px-4 text-right">Net risk</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#F1F5F9] text-[12.5px]">
+            {rows.map((r) => (
+              <tr key={r.id} className="hover:bg-[#F8FAFC]">
+                <td className="py-2 px-4 text-[#475569] tabular-nums whitespace-nowrap">{r.ts?.slice(0, 16).replace("T", " ")}</td>
+                <td className="py-2 px-4 font-mono text-[#0F172A]">{r.ip}</td>
+                <td className="py-2 px-4">
+                  <span className={`whitespace-nowrap text-[11px] font-medium border px-2 py-0.5 rounded ${NET_BADGE[r.category] || NET_BADGE.residential}`}>
+                    {NET_LABEL[r.category] || r.category}
+                  </span>
+                </td>
+                <td className="py-2 px-4 text-[#475569] whitespace-nowrap">{r.city}{r.country && r.country !== "??" ? `, ${r.country}` : ""}</td>
+                <td className="py-2 px-4 text-[#64748B] max-w-[160px] truncate hidden xl:table-cell" title={r.device}>{r.device || "—"}</td>
+                <td className="py-2 px-4">
+                  {r.signals ? (
+                    <div className="flex flex-wrap gap-1">
+                      {r.signals.split(",").map((sig) => (
+                        <span key={sig} className="whitespace-nowrap text-[10.5px] text-[#475569] bg-[#F1F5F9] rounded px-1.5 py-0.5">
+                          {sig.replaceAll("_", " ")}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-[#94A3B8]">—</span>
+                  )}
+                </td>
+                <td className={`py-2 px-4 text-right tabular-nums font-semibold ${r.network_risk >= 40 ? "text-[#DC2626]" : r.network_risk > 0 ? "text-[#D97706]" : "text-[#64748B]"}`}>
+                  {r.network_risk}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export default function UserProfile() {
   const { userId } = useParams();
   const navigate = useNavigate();
@@ -153,11 +232,16 @@ export default function UserProfile() {
 
   useEffect(() => {
     setLoading(true);
+    setError(null);
+    setProfile(null);
     fetchUserProfile(userId)
       .then(setProfile)
-      .catch(() =>
-        setError("Failed to load user investigation profile. The user may not exist or the backend is offline.")
-      )
+      .catch((err) => {
+        const status = err?.response?.status;
+        if (status === 403) setError("Access restricted: your role can only view your own profile.");
+        else if (status === 404) setError(`User ${userId} was not found.`);
+        else setError("Failed to load user investigation profile. The backend may be offline.");
+      })
       .finally(() => setLoading(false));
   }, [userId]);
 
@@ -309,6 +393,9 @@ export default function UserProfile() {
           ))}
         </div>
       </div>
+
+      {/* ── Login & Network Context (VPN / Tor / impossible travel) ─── */}
+      <LoginContextTable rows={profile.login_history || []} />
 
       {/* ── Recommended Investigative Steps ─────────────────────────── */}
       <InvestigationSteps score={profile.risk_score || 0} logs={logs} />

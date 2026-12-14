@@ -94,6 +94,7 @@ export default function BehaviourChart({
           fill={`url(#${gradId})`}
           dot={false}
           activeDot={{ r: 3.5, fill: color, stroke: "#FFFFFF", strokeWidth: 2 }}
+          isAnimationActive={false}
         />
       </AreaChart>
     </ResponsiveContainer>

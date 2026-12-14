@@ -25,3 +25,14 @@ dist-ssr/
 *.log
 backend/data/*.db-wal
 backend/data/*.db-shm
+
+# Generated on first backend start (see backend/reset_demo.py)
+backend/data/behaviorsentinel.db
+backend/data/feature_matrix.csv
+backend/data/logs.csv
+backend/data/risk_scores.csv
+backend/data/daily_risk.csv
+backend/data/users_meta.csv
+backend/models/*.keras
+backend/models/*.pkl
+backend/.venv/

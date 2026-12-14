@@ -86,3 +86,9 @@ def get_profiler() -> UserProfiler:
     if _profiler is None:
         _profiler = UserProfiler()
     return _profiler
+
+
+def reset_profiler():
+    """Drop the cached feature matrix so the next call re-reads it."""
+    global _profiler
+    _profiler = None

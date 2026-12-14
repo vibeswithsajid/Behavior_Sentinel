@@ -60,7 +60,8 @@ export default function TopBar({ breadcrumbs = [], onMenuClick }) {
     setShowUserMenu(false);
     try {
       await login(roleUsername, rolePassword);
-      navigate("/dashboard");
+      // "/" routes by role; "/dashboard" showed ACCESS_RESTRICTED for intern/junior
+      navigate("/");
     } catch {
       /* ignore */
     }

@@ -28,6 +28,7 @@ IF_MODEL_PATH        = os.path.join(MODEL_DIR, "isolation_forest.pkl")
 AE_MODEL_PATH        = os.path.join(MODEL_DIR, "autoencoder.keras")
 SCALER_PATH          = os.path.join(MODEL_DIR, "scaler.pkl")
 SCORES_PATH          = os.path.join(DATA_DIR,  "risk_scores.csv")
+DAILY_RISK_PATH      = os.path.join(DATA_DIR,  "daily_risk.csv")
 
 DEV_FEATURES = [
     "login_hour_dev", "files_accessed_dev", "data_transfer_mb_dev",
@@ -42,6 +43,19 @@ def _minmax(arr: np.ndarray) -> np.ndarray:
     if mx - mn < 1e-9:
         return np.zeros_like(arr, dtype=float)
     return (arr - mn) / (mx - mn)
+
+
+def _calibrate(arr: np.ndarray, lo_pct: float = 50, hi_pct: float = 99.9) -> np.ndarray:
+    """
+    Map raw model scores to [0, 1]: the median user-day -> 0, a 1-in-1000 day -> 1.
+    Same calibration telemetry.py uses for real-time events. Min-max scaling was
+    used before, which gave 100 only to the single most extreme day in the dataset
+    and squashed every other insider below the alert threshold.
+    """
+    lo, hi = np.percentile(arr, lo_pct), np.percentile(arr, hi_pct)
+    if hi - lo < 1e-9:
+        return np.zeros_like(arr, dtype=float)
+    return np.clip((arr - lo) / (hi - lo), 0.0, 1.0)
 
 
 # ── Isolation Forest ──────────────────────────────────────────────────────────
@@ -63,11 +77,11 @@ def train_isolation_forest(X: np.ndarray):
 def if_anomaly_scores(model, X: np.ndarray) -> np.ndarray:
     """
     score_samples returns negative values; more negative = more anomalous.
-    Flip and normalise to [0, 1] → higher = more anomalous.
+    Flip and calibrate to [0, 1] → higher = more anomalous.
     """
     raw = model.score_samples(X)        # shape (n,)
     flipped = -raw                      # now higher = worse
-    return _minmax(flipped)
+    return _calibrate(flipped)
 
 
 # ── Autoencoder ───────────────────────────────────────────────────────────────
@@ -104,10 +118,10 @@ def train_autoencoder(X: np.ndarray):
 
 
 def ae_anomaly_scores(model, X: np.ndarray) -> np.ndarray:
-    """Reconstruction error per sample, normalised to [0, 1]."""
+    """Reconstruction error per sample, calibrated to [0, 1]."""
     X_pred = model.predict(X, verbose=0)
     recon_error = np.mean((X - X_pred) ** 2, axis=1)
-    return _minmax(recon_error)
+    return _calibrate(recon_error)
 
 
 # ── Ensemble scoring per user ─────────────────────────────────────────────────
@@ -145,10 +159,12 @@ def compute_user_scores(
 def run_detection(
     feature_matrix_path: str = FEATURE_MATRIX_PATH,
     save_models: bool = True,
+    retrain: bool = False,
 ) -> pd.DataFrame:
     """
     Full detection pipeline.
-    If models are already saved, load them; otherwise train from scratch.
+    If models are already saved (and retrain is False), load them;
+    otherwise train from scratch.
     Returns DataFrame with columns [user_id, risk_score].
     """
     from sklearn.preprocessing import StandardScaler
@@ -161,7 +177,7 @@ def run_detection(
     user_ids = fm["user_id"].values
 
     # ── Scaler ──────────────────────────────────────────────────────────────
-    if os.path.exists(SCALER_PATH):
+    if os.path.exists(SCALER_PATH) and not retrain:
         print("  Loading existing scaler...")
         scaler = joblib.load(SCALER_PATH)
         X = scaler.transform(X_raw)
@@ -173,7 +189,7 @@ def run_detection(
             print(f"  Scaler saved → {SCALER_PATH}")
 
     # ── Isolation Forest ────────────────────────────────────────────────────
-    if os.path.exists(IF_MODEL_PATH):
+    if os.path.exists(IF_MODEL_PATH) and not retrain:
         print("  Loading existing IsolationForest...")
         if_model = joblib.load(IF_MODEL_PATH)
     else:
@@ -185,7 +201,7 @@ def run_detection(
     if_scores = if_anomaly_scores(if_model, X)
 
     # ── Autoencoder ─────────────────────────────────────────────────────────
-    if os.path.exists(AE_MODEL_PATH):
+    if os.path.exists(AE_MODEL_PATH) and not retrain:
         print("  Loading existing Autoencoder...")
         import tensorflow as tf
         ae_model = tf.keras.models.load_model(AE_MODEL_PATH)
@@ -200,6 +216,14 @@ def run_detection(
     # ── Ensemble ─────────────────────────────────────────────────────────────
     print("  Computing ensemble scores...")
     user_scores = compute_user_scores(if_scores, ae_scores, user_ids)
+
+    # Per-day fleet risk (real data for the dashboard trend chart)
+    daily = pd.DataFrame({"day": fm["day"].values,
+                          "score": (0.5 * if_scores + 0.5 * ae_scores) * 100})
+    daily = (daily.groupby("day")["score"]
+             .agg(mean_risk="mean", max_risk="max", users="count")
+             .round(1).reset_index())
+    daily.to_csv(DAILY_RISK_PATH, index=False)
     user_scores = user_scores.sort_values("risk_score", ascending=False).reset_index(drop=True)
 
     # Save scores CSV

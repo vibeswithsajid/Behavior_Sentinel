@@ -214,3 +214,10 @@ def get_explainer() -> SHAPExplainer:
     if _explainer_instance is None:
         _explainer_instance = SHAPExplainer()
     return _explainer_instance
+
+
+def reset_explainer():
+    """Drop the cached explainer so the next call reloads the retrained
+    model and refreshed feature matrix (called after each pipeline run)."""
+    global _explainer_instance
+    _explainer_instance = None

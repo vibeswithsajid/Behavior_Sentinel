@@ -11,23 +11,26 @@ Fixed accounts (seeded at startup):
 JWT tokens (HS256, 24 h expiry).
 """
 
+import logging
 import os
+import secrets
 from datetime import datetime, timedelta
 from typing import Optional
 
+import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-
-try:
-    from jose import JWTError, jwt
-    import bcrypt as _bcrypt_mod
-    _AUTH_AVAILABLE = True
-except ImportError:
-    _AUTH_AVAILABLE = False
+from jose import JWTError, jwt
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-SECRET_KEY = os.getenv("BS_SECRET_KEY", "behaviorsentinel-secret-key-2024-demo")
+SECRET_KEY = os.getenv("BS_SECRET_KEY")
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_urlsafe(32)
+    logging.getLogger(__name__).warning(
+        "BS_SECRET_KEY is unset. Generated a process-local JWT secret. "
+        "Set BS_SECRET_KEY to keep tokens valid across restarts or multiple workers."
+    )
 ALGORITHM  = "HS256"
 TOKEN_EXPIRE_HOURS = 24
 
@@ -77,30 +80,20 @@ FIXED_USERS = [
 
 # ── Password hashing (direct bcrypt) ─────────────────────────────────────────
 
-if _AUTH_AVAILABLE:
-    def hash_password(plain: str) -> str:
-        return _bcrypt_mod.hashpw(plain.encode("utf-8"), _bcrypt_mod.gensalt()).decode("utf-8")
+def hash_password(plain: str) -> str:
+    return bcrypt.hashpw(plain.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
-    def verify_password(plain: str, hashed: str) -> bool:
-        try:
-            return _bcrypt_mod.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
-        except Exception:
-            return False
-else:
-    def hash_password(plain: str) -> str:        # type: ignore
-        return plain
 
-    def verify_password(plain: str, hashed: str) -> bool:  # type: ignore
-        return plain == hashed
+def verify_password(plain: str, hashed: str) -> bool:
+    try:
+        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+    except ValueError:
+        return False
 
 
 # ── JWT helpers ───────────────────────────────────────────────────────────────
 
 def create_token(user_id: str, role: str, name: str) -> str:
-    if not _AUTH_AVAILABLE:
-        # Return a simple colon-encoded token as fallback
-        return f"{user_id}:{role}:{name}"
-
     expire = datetime.utcnow() + timedelta(hours=TOKEN_EXPIRE_HOURS)
     return jwt.encode(
         {"sub": user_id, "role": role, "name": name, "exp": expire},
@@ -110,12 +103,6 @@ def create_token(user_id: str, role: str, name: str) -> str:
 
 
 def decode_token(token: str) -> dict:
-    if not _AUTH_AVAILABLE:
-        parts = token.split(":")
-        if len(parts) >= 3:
-            return {"sub": parts[0], "role": parts[1], "name": parts[2]}
-        raise ValueError("Invalid token")
-
     try:
         return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError as e:

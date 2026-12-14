@@ -37,6 +37,8 @@ _SCALER = None
 _IF_MODEL = None
 _AE_MODEL = None
 _USER_BASELINES: Dict[str, Dict[str, float]] = {}
+# Score calibration learned from the training data: (p50, p99.9) of each model's raw score
+_CALIB = {"if": (0.35, 0.67), "ae": (0.0, 0.02)}
 _LIVE_FEED_RING_BUFFER: List[Dict[str, Any]] = []
 _MAX_RING_BUFFER_SIZE = 100
 
@@ -53,6 +55,18 @@ def _load_engine():
         _IF_MODEL = joblib.load(IF_MODEL_PATH)
     if os.path.exists(AE_MODEL_PATH):
         _AE_MODEL = tf.keras.models.load_model(AE_MODEL_PATH)
+
+    # Calibrate raw model outputs against their distribution on historical user-days:
+    # median day → 0, a 1-in-1000 day (99.9th percentile) → 1. Previously hard-coded
+    # constants saturated at ~99.5th pct, so a single after-hours event read as CRITICAL.
+    if _SCALER is not None and _IF_MODEL is not None and os.path.exists(FEATURE_MATRIX_PATH):
+        fm = pd.read_csv(FEATURE_MATRIX_PATH)
+        Xh = _SCALER.transform(fm[DEV_FEATURES].fillna(0).values.astype(np.float32))
+        raw_if = -_IF_MODEL.score_samples(Xh)
+        _CALIB["if"] = (float(np.percentile(raw_if, 50)), float(np.percentile(raw_if, 99.9)))
+        if _AE_MODEL is not None:
+            mse = np.mean((Xh - _AE_MODEL.predict(Xh, verbose=0)) ** 2, axis=1)
+            _CALIB["ae"] = (float(np.percentile(mse, 50)), float(np.percentile(mse, 99.9)))
 
     # Compute per-user historical baselines from logs.csv or database
     logs_csv = os.path.join(DATA_DIR, "logs.csv")
@@ -122,10 +136,13 @@ def evaluate_telemetry_event(
     elif action == "usb_export":
         usb_events = max(usb_events, 2.0)
     elif action == "mass_exfiltration":
-        data_transfer_mb = max(data_transfer_mb, 850.0)
-        files_accessed = max(files_accessed, 80.0)
-        is_after_hours = 1
-        hour = 2
+        # Defaults only — respect the values the client actually reported
+        if "bytes_mb" not in details and "data_transfer_mb" not in details:
+            data_transfer_mb = max(data_transfer_mb, 850.0)
+        if "files_count" not in details and "files_accessed" not in details:
+            files_accessed = max(files_accessed, 80.0)
+        if "hour" not in details:
+            is_after_hours, hour = 1, 2
 
     # Compute 7 deviation features: (val - mean) / std
     devs = [
@@ -149,8 +166,8 @@ def evaluate_telemetry_event(
     # 1. Isolation Forest score
     if _IF_MODEL is not None:
         raw_if = -float(_IF_MODEL.score_samples(X_scaled)[0])
-        # Model returns roughly 0.30 to 0.70; normalise to 0..1
-        if_score = float(np.clip((raw_if - 0.35) / 0.32, 0.0, 1.0))
+        lo, hi = _CALIB["if"]
+        if_score = float(np.clip((raw_if - lo) / max(hi - lo, 1e-6), 0.0, 1.0))
     else:
         if_score = 0.2
 
@@ -158,7 +175,8 @@ def evaluate_telemetry_event(
     if _AE_MODEL is not None:
         recon = _AE_MODEL.predict(X_scaled, verbose=0)
         mse = float(np.mean((X_scaled - recon) ** 2))
-        ae_score = float(np.clip(mse / 0.02, 0.0, 1.0))
+        lo, hi = _CALIB["ae"]
+        ae_score = float(np.clip((mse - lo) / max(hi - lo, 1e-9), 0.0, 1.0))
     else:
         ae_score = 0.2
 
@@ -173,6 +191,23 @@ def evaluate_telemetry_event(
         risk_score = max(risk_score, 72.0)
     elif files_accessed <= 15 and data_transfer_mb <= 25 and failed_logins == 0 and not is_after_hours:
         risk_score = min(risk_score, 18.5)
+    elif files_accessed <= 15 and data_transfer_mb <= 25 and failed_logins == 0 and usb_events == 0:
+        # Only weak signal is the hour (e.g. late remote work): watch-list, never an incident on its own
+        risk_score = min(risk_score, 45.0)
+
+    behavioral_score = risk_score
+
+    # ── Network / login context (VPN, Tor, new country, impossible travel) ──
+    net_ctx = None
+    src_ip = details.get("ip") or details.get("source_ip")
+    if src_ip:
+        from network_context import evaluate_context
+        net_ctx = evaluate_context(user_id, src_ip, device=details.get("device"), when=now)
+        n = net_ctx["network_risk"] / 100.0
+        b = behavioral_score / 100.0
+        # Two independent evidence sources → probabilistic OR.
+        # VPN alone stays below the alert line; VPN + abnormal behaviour escalates.
+        risk_score = round((1 - (1 - b) * (1 - n)) * 100.0, 1)
 
     # Determine severity level
     if risk_score >= 80:
@@ -198,6 +233,9 @@ def evaluate_telemetry_event(
     if files_accessed > base["files_accessed_mean"] * 3:
         drivers.append({"driver": f"Mass Directory Harvesting ({int(files_accessed)} files accessed)", "weight": "+22%"})
 
+    if net_ctx and net_ctx["drivers"]:
+        drivers = net_ctx["drivers"] + drivers
+
     if not drivers:
         drivers.append({"driver": "Normal operational pattern within baseline threshold", "weight": "0%"})
 
@@ -206,8 +244,14 @@ def evaluate_telemetry_event(
     user_name = user_info["name"] if user_info else user_id
 
     if severity in ("critical", "high"):
-        reasons = [d["driver"] for d in drivers[:2]]
-        explanation = f"Flagged {user_name} ({user_id}): Detected " + " and ".join(reasons) + f". Risk Score evaluated at {risk_score} ({severity.upper()})."
+        reasons = [d["driver"] for d in drivers[:3]]
+        explanation = f"Flagged {user_name} ({user_id}): Detected " + "; ".join(reasons) + f". Risk Score evaluated at {risk_score} ({severity.upper()})."
+    elif net_ctx and net_ctx["network_risk"] > 0:
+        explanation = (
+            f"{user_name} ({user_id}) connected via {net_ctx['network_label']} ({net_ctx['city']}). "
+            f"Behaviour itself is within baseline (behavioural score {behavioral_score}), so no alert — "
+            f"session placed on watch (score {risk_score})."
+        )
     else:
         explanation = f"{user_name} ({user_id}) activity verified normal. Behavioral metrics within standard baseline."
 
@@ -222,7 +266,7 @@ def evaluate_telemetry_event(
     )
 
     # Update latest user risk score in database
-    db.upsert_risk_scores([{"user_id": user_id, "risk_score": risk_score}])
+    db.upsert_risk_scores([{"user_id": user_id, "risk_score": risk_score}], source="realtime")
 
     # Trigger alert if risk >= 65
     alert_triggered = False
@@ -232,8 +276,8 @@ def evaluate_telemetry_event(
         conn = db._get_conn()
         cur = conn.cursor()
         cur.execute(
-            """INSERT INTO alerts (user_id, risk_score, severity, explanation, dismissed)
-               VALUES (?, ?, ?, ?, 0)""",
+            """INSERT INTO alerts (user_id, risk_score, severity, explanation, dismissed, source)
+               VALUES (?, ?, ?, ?, 0, 'realtime')""",
             (user_id, risk_score, severity, explanation),
         )
         alert_id = cur.lastrowid
@@ -252,6 +296,8 @@ def evaluate_telemetry_event(
         "alert_triggered": alert_triggered,
         "alert_id": alert_id,
         "drivers": drivers,
+        "behavioral_score": behavioral_score,
+        "network_context": net_ctx,
         "explanation": explanation,
         "source_app": source_app,
         "timestamp": now.isoformat() + "Z",
@@ -269,3 +315,12 @@ def evaluate_telemetry_event(
 def get_live_feed(limit: int = 20) -> List[Dict[str, Any]]:
     """Return recent telemetry events from the live feed."""
     return _LIVE_FEED_RING_BUFFER[:limit]
+
+
+def reset_engine():
+    """Force models and per-user baselines to reload on the next event
+    (called after the batch pipeline retrains models or adds new logs)."""
+    global _MODELS_LOADED, _SCALER, _IF_MODEL, _AE_MODEL
+    _MODELS_LOADED = False
+    _SCALER = _IF_MODEL = _AE_MODEL = None
+    _USER_BASELINES.clear()

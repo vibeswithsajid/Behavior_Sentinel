@@ -19,6 +19,21 @@ API.interceptors.request.use((config) => {
   return config;
 });
 
+// ── Expired / invalid token handling ─────────────────────────────────────────
+// Tokens expire after 24h. Without this, a stale token in localStorage made
+// every page show "backend offline" errors with no way back to the login.
+API.interceptors.response.use(
+  (resp) => resp,
+  (error) => {
+    if (error?.response?.status === 401 && localStorage.getItem("bs_user")) {
+      localStorage.removeItem("bs_user");
+      sessionStorage.setItem("bs_logged_out", "true");
+      if (window.location.pathname !== "/login") window.location.assign("/login");
+    }
+    return Promise.reject(error);
+  }
+);
+
 // ── Auth ──────────────────────────────────────────────────────────────────────
 export const loginUser = (username, password) =>
   API.post("/api/login", { username, password }).then((r) => r.data);
@@ -60,3 +75,7 @@ export const fetchStats = () => API.get("/api/stats").then((r) => r.data);
 /** Fetch live telemetry events stream. */
 export const fetchLiveTelemetry = (limit = 20) =>
   API.get(`/api/telemetry/live-feed?limit=${limit}`).then((r) => r.data);
+
+/** Real per-day fleet risk from the last detection run. (senior_manager+) */
+export const fetchRiskHistory = (days = 14) =>
+  API.get(`/api/risk-history?days=${days}`).then((r) => r.data);

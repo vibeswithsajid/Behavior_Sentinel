@@ -30,13 +30,15 @@ import io
 import os
 import csv
 import asyncio
+import secrets
 import zipfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import Response
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -49,9 +51,15 @@ app = FastAPI(
 )
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
+allowed_origins = os.getenv(
+    "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
+    allow_origins=[
+        origin for entry in allowed_origins.split(",")
+        if (origin := entry.strip()) and origin != "*"
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -72,7 +80,9 @@ def _run_full_pipeline(force_retrain: bool = False):
     import database as db
     from ingest import compute_features
     from detector import run_detection, models_exist
-    from explainer import get_explainer
+    from explainer import get_explainer, reset_explainer
+    from profiler import reset_profiler
+    from telemetry import reset_engine
 
     logs_csv  = os.path.join(DATA_DIR, "logs.csv")
     fmatrix   = os.path.join(DATA_DIR, "feature_matrix.csv")
@@ -82,11 +92,16 @@ def _run_full_pipeline(force_retrain: bool = False):
 
     save_models = not models_exist() or force_retrain
     print("[pipeline] Running detection...")
-    scores_df = run_detection(fmatrix, save_models=save_models)
+    scores_df = run_detection(fmatrix, save_models=save_models, retrain=force_retrain)
     scores    = scores_df.to_dict(orient="records")
 
     db.upsert_risk_scores(scores)
     scores_dict = {s["user_id"]: s["risk_score"] for s in scores}
+
+    # Feature matrix (and possibly models) changed — drop stale in-memory caches
+    reset_explainer()
+    reset_profiler()
+    reset_engine()
 
     explainer = get_explainer()
     flagged   = [s["user_id"] for s in scores if s["risk_score"] > 65]
@@ -109,6 +124,12 @@ async def startup_event():
     print("=== BehaviorSentinel API v2.0 — starting up ===")
     db.init_db()
 
+    # Fresh clone: generate the deterministic synthetic dataset (50 users, 3 planted insiders)
+    if not os.path.exists(os.path.join(DATA_DIR, "logs.csv")):
+        import runpy
+        print("[startup] No logs.csv — generating synthetic dataset...")
+        runpy.run_path(os.path.join(DATA_DIR, "synthetic_logs.py"), run_name="__main__")
+
     # Seed fixed auth users
     db.seed_auth_users(FIXED_USERS)
     print("[startup] 4 auth users seeded.")
@@ -116,6 +137,10 @@ async def startup_event():
     # Seed 45-day synthetic history for the 4 fixed users
     fixed_ids = [u["user_id"] for u in FIXED_USERS]
     seed_history_for_users(fixed_ids, n_days=45)
+
+    # Seed normal login/network baselines (office LAN + corporate VPN)
+    from network_context import seed_login_history
+    seed_login_history(fixed_ids)
 
     # Load any existing CSV logs into DB
     logs_csv = os.path.join(DATA_DIR, "logs.csv")
@@ -145,11 +170,12 @@ class LoginRequest(BaseModel):
 
 
 @app.post("/api/login", tags=["Auth"])
-def login(body: LoginRequest) -> Dict[str, Any]:
-    """Authenticate and return a JWT token."""
+def login(body: LoginRequest, request: Request) -> Dict[str, Any]:
+    """Authenticate and return a JWT token. Also scores the login's network context."""
     import database as db
     from auth import verify_password, create_token
     from activity_logger import record_login
+    from network_context import evaluate_context, client_ip
 
     user = db.get_auth_user(body.username)
     if not user or not verify_password(body.password, user["password_hash"]):
@@ -160,6 +186,10 @@ def login(body: LoginRequest) -> Dict[str, Any]:
 
     record_login(user["user_id"], success=True)
     token = create_token(user["user_id"], user["role"], user.get("username", ""))
+    login_ctx = evaluate_context(
+        user["user_id"], client_ip(request),
+        device=request.headers.get("user-agent", "")[:120] or None,
+    )
 
     # Get profile info
     profile = db.get_user(user["user_id"])
@@ -169,6 +199,7 @@ def login(body: LoginRequest) -> Dict[str, Any]:
         "role":    user["role"],
         "name":    profile["name"] if profile else user["username"],
         "department": profile["department"] if profile else "",
+        "login_context": {k: login_ctx[k] for k in ("network_label", "city", "network_risk", "signals")},
     }
 
 
@@ -250,6 +281,7 @@ def get_user_profile(
         "explanation": explanation,
         "logs":        logs,
         "activity":    activity,
+        "login_history": db.get_login_contexts(user_id, limit=15),
     }
 
 
@@ -353,7 +385,22 @@ def get_stats(current_user: dict = Depends(__import__('auth').require_role("seni
         "high_risk_users": len([s for s in scores if s >= 65]),
         "avg_risk_score":  round(sum(scores) / len(scores), 1) if scores else 0,
         "last_scan":       last_scan,
+        "events_analyzed": db.count_events(),
     }
+
+
+@app.get("/api/risk-history", tags=["Dashboard"])
+def get_risk_history(
+    days: int = 14,
+    current_user: dict = Depends(__import__('auth').require_role("senior_manager")),
+) -> List[Dict[str, Any]]:
+    """Real per-day fleet risk (mean / max ensemble score) from the last detection run."""
+    import pandas as pd
+    path = os.path.join(DATA_DIR, "daily_risk.csv")
+    if not os.path.exists(path):
+        return []
+    df = pd.read_csv(path).sort_values("day").tail(days)
+    return df.to_dict(orient="records")
 
 
 # ── My Activity (any role) ────────────────────────────────────────────────────
@@ -383,16 +430,17 @@ def get_my_activity(current_user: dict = Depends(__import__('auth').get_current_
 
 # ── Download Routes ───────────────────────────────────────────────────────────
 
-def _make_csv_response(rows: list, filename: str) -> StreamingResponse:
+def _make_csv_response(rows: list, filename: str) -> Response:
     if not rows:
         rows = [{"message": "No data available"}]
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=rows[0].keys())
     writer.writeheader()
     writer.writerows(rows)
-    output.seek(0)
-    return StreamingResponse(
-        io.BytesIO(output.getvalue().encode()),
+    # Plain Response (not StreamingResponse) so Content-Length is set —
+    # ActivityMiddleware reads it to record bytes downloaded.
+    return Response(
+        content=output.getvalue().encode(),
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
@@ -462,15 +510,31 @@ def download_full_report(current_user: dict = Depends(__import__('auth').require
             writer.writerows(alerts)
             zf.writestr("alerts.csv", out.getvalue())
 
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
+    return Response(
+        content=buf.getvalue(),
         media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename=behaviorsentinel_full_{datetime.utcnow().date()}.zip"},
     )
 
 
 # ── Telemetry Ingestion (Client Company Webhook) ──────────────────────────────
+
+telemetry_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_telemetry_api_key(
+    api_key: Optional[str] = Depends(telemetry_api_key_header),
+) -> None:
+    expected_key = os.getenv("TELEMETRY_API_KEY")
+    if not expected_key or not api_key or not secrets.compare_digest(
+        api_key.encode("utf-8"), expected_key.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing telemetry API key",
+            headers={"WWW-Authenticate": "APIKey"},
+        )
+
 
 class TelemetryEventRequest(BaseModel):
     user_id: str
@@ -479,7 +543,11 @@ class TelemetryEventRequest(BaseModel):
     source_app: Optional[str] = "Apex Global Workspace"
 
 
-@app.post("/api/telemetry/event", tags=["Telemetry"])
+@app.post(
+    "/api/telemetry/event",
+    tags=["Telemetry"],
+    dependencies=[Depends(require_telemetry_api_key)],
+)
 def ingest_telemetry_event(body: TelemetryEventRequest) -> Dict[str, Any]:
     """
     Ingest a real-time telemetry event from an external client enterprise (e.g. Apex Global).

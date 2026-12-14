@@ -209,7 +209,7 @@ export default function MyActivity() {
           <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between">
             <div>
               <h4 className="text-[14px] font-semibold text-[#0F172A]">
-                Recent 7-Day Activity Audit
+                Recent 14-Day Activity Audit
               </h4>
               <p className="text-[12px] text-[#64748B] mt-0.5">
                 Workstation and portal access events logged by the EDR agent
